@@ -1,0 +1,6 @@
+# No virtual environment libs
+.venv
+
+# No local files
+local.env
+.env
