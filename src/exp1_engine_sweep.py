@@ -1,5 +1,5 @@
 """
-Step 2 (Experiment 1): Systematic MuJoCo vs. PyBullet Disagreement Sweep.
+Experiment 1: Systematic MuJoCo vs. PyBullet Disagreement Sweep.
 Sweeps shapes, contact regimes, physical parameters, and timesteps with
 effective friction matched, saving results/exp1_sweep.json and 2 figures.
 """
