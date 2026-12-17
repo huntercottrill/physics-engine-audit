@@ -40,6 +40,7 @@
 \usepackage{nicefrac}       % compact symbols for 1/2, etc.
 \usepackage{microtype}      % microtypography
 \usepackage{xcolor}         % colors
+\usepackage{placeins}
 \usepackage{graphicx}       % figures
 
 \title{Auditing the Physics Beneath the Policy: An Empirical Study of Rigid-Body Simulation, Calibration Transfer, and Closed-Loop Sensitivity}
@@ -85,13 +86,13 @@ We address this gap through a three-stage empirical audit organized around three
 \label{sec:related}
 
 \paragraph{Rigid-body simulation fidelity and contact solvers.}
-Mainstream robotics simulators differ fundamentally in contact formulation: MuJoCo solves a convex compliant soft-contact optimization problem~\cite{todorov2012mujoco}, whereas Bullet/PyBullet~\cite{coumans2016pybullet} and 2D Chipmunk/\texttt{pymunk} engines rely on impulse-based linear complementarity (LCP/PGS) rigid solvers. Prior cross-engine studies have documented solver-dependent divergence in contact-rich dynamics~\cite{erez2015simulation,chung2016predictable,acosta2022validating}.
+Mainstream robotics simulators differ fundamentally in contact formulation: MuJoCo solves a convex compliant soft-contact optimization problem~[1], whereas Bullet/PyBullet~[2] and 2D Chipmunk/\texttt{pymunk} engines rely on impulse-based linear complementarity (LCP/PGS) rigid solvers. Prior cross-engine studies have documented solver-dependent divergence in contact-rich dynamics~[3--5].
 
 \paragraph{System identification and hybrid residual physics.}
-Derivative-free system identification~\cite{chebotar2019closing,ramos2019bayessim} fits simulator parameters to observed trajectories but suffers from unidentifiability when contact modes are not excited. Hybrid residual models~\cite{ajay2018augmenting,zeng2020tossingbot} augment analytical physics with neural networks, while deep ensembles~\cite{lakshminarayanan2017simple} provide practical epistemic uncertainty estimates for OOD detection.
+Derivative-free system identification~[6, 7] fits simulator parameters to observed trajectories but suffers from unidentifiability when contact modes are not excited. Hybrid residual models~[8, 9] augment analytical physics with neural networks, while deep ensembles~[10] provide practical epistemic uncertainty estimates for OOD detection.
 
 \paragraph{Imitation learning, action chunking, and evaluation fidelity.}
-Behavioral cloning (BC) on human demonstrations suffers from mode averaging under multimodal trajectories. Receding-horizon action chunking~\cite{zhao2023act} echoes classical model predictive control (MPC), while generative policies---including Diffusion Policy~\cite{chi2023diffusion} and Conditional Flow Matching~\cite{lipman2023flow}---capture multimodal action distributions. To evaluate whether simulation rankings reflect reality, SIMPLER~\cite{li2024simpler} introduces Spearman $\rho$, Pearson $r$, and Mean Maximum Rank Violation (MMRV), which we adopt for our closed-loop PushT audit.
+Behavioral cloning (BC) on human demonstrations suffers from mode averaging under multimodal trajectories. Receding-horizon action chunking~[13] echoes classical model predictive control (MPC), while generative policies---including Diffusion Policy~[11] and Conditional Flow Matching~[12]---capture multimodal action distributions. To evaluate whether simulation rankings reflect reality, SIMPLER~[14] introduces Spearman $\rho$, Pearson $r$, and Mean Maximum Rank Violation (MMRV), which we adopt for our closed-loop PushT audit.
 
 \section{Problem formulation and evaluation methodology}
 \label{sec:method}
@@ -244,7 +245,7 @@ Teleporting PyBullet's rigid solver to MuJoCo's compliant soft-contact poses tri
 \subsection{Simulator code audit and perturbation design}
 Inspecting \texttt{gym-pusht 0.1.8} (\texttt{pymunk 6.11.1}) at runtime reveals three undocumented physics mechanisms: (1) a live \textbf{silent \texttt{Body}-vs-\texttt{Shape} friction bug}, where \texttt{agent.friction = 1} and \texttt{block.friction = 1} create unused Python attributes on \texttt{pymunk.Body} while leaving actual collision \texttt{Shape} friction at $[0.0]$ and $[0.0, 0.0]$; (2) \textbf{quasi-static zero damping} (\texttt{space.damping = 0.0}), which zeros all momentum every $10\text{ ms}$ substep (whereas even $d = 0.001$ restores $50.1\%$ velocity retention over one $0.1\text{ s}$ action step via $d^{0.1}$); and (3) a \textbf{hidden $100\text{ Hz}$ PD loop} running 10 substeps of $a = K_p(x_{\text{target}} - x) - K_v \dot{x}$ per $10\text{ Hz}$ action with critically damped default gains $(100, 20)$.
 
-We train three policy architectures across 3 seeds each on the 206 human demonstrations from \texttt{lerobot/pusht\_keypoints} ($25,650$ frames; verified $0.0\text{ px}$ max pairwise keypoint discrepancy against \texttt{gym-pusht}): \texttt{BC-MLP} (1-step reactive), \texttt{Chunk-MLP} (2-frame history $\to$ 8-step MSE chunk, execute 4), and \texttt{Flow-Chunk} ($x_1$-prediction Conditional Flow Matching ResMLP, 15 Euler steps $\to$ 8-step chunk, execute 4). All 9 policies are evaluated across 6 physics conditions on 100 paired initial states ($5,400$ episodes; Tables~\ref{tab:exp3_perf}--\ref{tab:exp3_simpler}).
+We train three policy architectures across 3 seeds each on the 206 human demonstrations from \texttt{lerobot/pusht\_keypoints~[15]} ($25,650$ frames; verified $0.0\text{ px}$ max pairwise keypoint discrepancy against \texttt{gym-pusht}): \texttt{BC-MLP} (1-step reactive), \texttt{Chunk-MLP} (2-frame history $\to$ 8-step MSE chunk, execute 4), and \texttt{Flow-Chunk} ($x_1$-prediction Conditional Flow Matching ResMLP, 15 Euler steps $\to$ 8-step chunk, execute 4). All 9 policies are evaluated across 6 physics conditions on 100 paired initial states ($5,400$ episodes; Tables~\ref{tab:exp3_perf}--\ref{tab:exp3_simpler}).
 
 \begin{table}[t]
   \caption{Closed-loop PushT performance across \texttt{pymunk} physics perturbations (100 paired episodes $\times$ 3 seeds, 95\% paired bootstrap CIs). Halving PD bandwidth (\texttt{soft\_pd}) dominates contact-physics perturbations.}
@@ -335,11 +336,11 @@ Experiments 1 and 2 use sim-to-sim evaluation (MuJoCo as surrogate ground truth 
 \section{Conclusion}
 \label{sec:conclusion}
 Across open-loop contact simulation, hybrid system identification, and 5,400 closed-loop manipulation rollouts, our audit demonstrates that neural policies do not render classical physics and control obsolete. Open-loop engines structurally diverge on sharp contacts, weak MAP priors and epistemic uncertainty gates symmetrically stabilize hybrid transfer, and closed-loop imitation policies remain acutely vulnerable to undocumented low-level PD gains and precision contact shifts beneath them.
-
+\FloatBarrier
 \begin{ack}
-This work was inspired by the curriculum and readings of the Georgia Tech MSCS Physical AI seminar; The author thanks the course staff for curating the foundational materials that motivated this empirical audit. The author also acknowledges the use of Google's Gemini 4 Neon as a research and writing assistant for experimental design discussion, Python and LaTeX code drafting, and manuscript editing; the author executed all experiments on local CPU and takes full responsibility for the verified data, analysis, and claims. This research did not receive external funding and the author declares that it has no competing interests. 
+This work was inspired by the curriculum and readings of the Georgia Tech MSCS Physical AI seminar; the author thanks the course staff for curating the foundational materials that motivated this empirical audit. The author also acknowledges the use of Google's Gemini 4 Neon as a research and writing assistant for experimental design discussion, Python and LaTeX code drafting, and manuscript editing; the author executed all experiments on local CPU and takes full responsibility for the verified data, analysis, and claims. This research did not receive external funding and the author declares no competing interests. 
 \end{ack}
-
+\clearpage
 \section*{References}
 \medskip
 {
@@ -376,7 +377,7 @@ This work was inspired by the curriculum and readings of the Georgia Tech MSCS P
 }
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-
+\clearpage
 \appendix
 
 \section{Compute and software reproducibility manifest}
