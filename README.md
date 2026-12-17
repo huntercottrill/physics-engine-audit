@@ -1,4 +1,5 @@
 # Auditing the Physics Beneath the Policy
+[Read the full paper (PDF)](paper/paper_neurips_2026.pdf)
 
 An empirical audit of rigid-body simulation fidelity, out-of-distribution (OOD) calibration transfer, and closed-loop imitation-learning policy sensitivity across **MuJoCo**, **PyBullet**, and **`gym-pusht` (`pymunk`)**.
 

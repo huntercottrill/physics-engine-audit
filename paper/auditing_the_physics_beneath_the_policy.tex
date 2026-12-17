@@ -1,0 +1,404 @@
+\documentclass{article}
+
+% if you need to pass options to natbib, use, e.g.:
+%     \PassOptionsToPackage{numbers, compress}{natbib}
+% before loading neurips_2026
+
+% The authors should use one of these tracks.
+% Before accepting by the NeurIPS conference, select one of the options below.
+% 0. "default" for submission
+\usepackage[preprint]{neurips_2026}
+% the "default" option is equal to the "main" option, which is used for the Main Track with double-blind reviewing.
+% 1. "main" option is used for the Main Track
+%  \usepackage[main]{neurips_2026}
+% 2. "position" option is used for the Position Paper Track
+%  \usepackage[position]{neurips_2026}
+% 3. "eandd" option is used for the Evaluations & Datasets Track
+%  \usepackage[eandd]{neurips_2026}
+% 4. "creativeai" option is used for the Creative AI Track
+%  \usepackage[creativeai]{neurips_2026}
+% 5. "sglblindworkshop" option is used for the Workshop with single-blind reviewing
+%  \usepackage[sglblindworkshop]{neurips_2026}
+% 6. "dblblindworkshop" option is used for the Workshop with double-blind reviewing
+%  \usepackage[dblblindworkshop]{neurips_2026}
+% 7. "education" option is used for the Education Track
+%  \usepackage[education]{neurips_2026}
+
+% "preprint" option is used for arXiv or other preprint submissions
+%  \usepackage[preprint]{neurips_2026}
+
+% to avoid loading the natbib package, add option nonatbib:
+%  \usepackage[nonatbib]{neurips_2026}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{amsmath}        % math environments
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+\usepackage{graphicx}       % figures
+
+\title{Auditing the Physics Beneath the Policy: An Empirical Study of Rigid-Body Simulation, Calibration Transfer, and Closed-Loop Sensitivity}
+
+\author{%
+  Hunter Cottrill\thanks{Code and experimental artifacts: \url{https://github.com/huntercottrill/physics-engine-audit}} \\
+  College of Computing \\
+  Georgia Institute of Technology \\
+  Atlanta, GA 30332 \\
+  \texttt{hcottrill3@gatech.edu}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Modern Physical AI benchmarks routinely evaluate neural manipulation policies inside rigid-body simulators whose contact solvers, undocumented defaults, and low-level control loops are treated as black boxes. We conduct a three-stage empirical audit spanning (i) open-loop rigid-body fidelity between MuJoCo and PyBullet, (ii) out-of-distribution (OOD) transfer of classical system identification (Sys-ID) versus learned residual physics, and (iii) 5,400 closed-loop rollouts of three imitation-learning architectures across six controlled \texttt{pymunk} physics perturbations on PushT. First, open-loop engines match closely on smooth sliding once friction semantics are aligned, but diverge sharply on sharp-corner impacts due to structural solver mismatch (compliant soft contact versus rigid impulse). Second, both naive Sys-ID ($46.46\text{ cm}$ OOD position RMSE from flat-objective restitution drift) and naive 1-step residual MLPs ($76.23\text{ cm}$ OOD) fail catastrophically out-of-distribution; weak physical MAP priors ($4.86\text{ cm}$) and uncertainty-gated ensembles ($5.58\text{ cm}$, gate openness $\alpha: 0.92 \to 0.18$) symmetrically rescue transfer, whereas $480\text{ Hz}$ closed-loop velocity injection explodes ($584.54\text{ cm}$) from soft-versus-rigid depenetration impulses. Third, on closed-loop PushT (\texttt{gym-pusht 0.1.8}), we uncover a live \texttt{Body}-versus-\texttt{Shape} zero-friction bug, zero space damping, and a hidden $100\text{ Hz}$ PD loop ($K_p=100, K_v=20$); halving PD bandwidth collapses \texttt{Flow-Chunk} binary success by $4.3\times$ ($52.7\% \to 12.3\%$), while realistic combined contact shifts degrade precision success by $13.0\text{ pp}$ and drop 9-policy rank fidelity to Spearman $\rho = 0.733$ ($\text{MMRV} = 0.073$). Neural policies do not transcend the classical physics and control layers beneath them---reliable Physical AI evaluation requires auditing hidden low-level loops, enforcing prior and uncertainty safeguards in calibration, and reporting precision-sensitive paired ranking metrics.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Modern robotic manipulation systems operate as a two-layer hybrid stack: a slow, high-level neural policy ($5$--$50\text{ Hz}$) issuing spatial targets above a fast, classical physics and control substrate ($100$--$1000\text{ Hz}$ proportional-derivative (PD) or impedance loops and rigid-body contact solvers). Yet benchmark papers frequently spotlight the neural architecture while treating the underlying simulator, contact conventions, and classical motor loops as an unexamined black box.
+
+Existing simulator audits largely split into two disconnected camps: open-loop physics comparisons that ignore closed-loop feedback stabilization, and closed-loop imitation or reinforcement learning benchmarks that assume simulator validity. As a result, it remains unclear which open-loop discrepancies are harmlessly absorbed by closed-loop replanning and which undocumented simulator defaults silently distort policy performance or invert model rankings.
+
+We address this gap through a three-stage empirical audit organized around three research questions:
+\begin{itemize}
+  \item \textbf{RQ1 (Solver and topology fidelity):} Where do mainstream rigid-body engines (MuJoCo versus PyBullet) agree or structurally diverge across contact topologies?
+  \item \textbf{RQ2 (Calibration versus residual ML transfer):} Can classical parameter calibration or learned neural residuals bridge structural solver mismatch without failing silently out-of-distribution?
+  \item \textbf{RQ3 (Closed-loop sensitivity and ranking fidelity):} When a neural policy operates closed-loop on a standard benchmark (PushT), do undocumented simulator bugs and hidden classical PD gains alter task success or invert policy rankings?
+\end{itemize}
+
+\paragraph{Summary of contributions.}
+\begin{enumerate}
+  \item \textbf{Cross-engine contact audit:} A controlled MuJoCo-versus-PyBullet benchmark isolating multiplicative friction semantics, timestep convergence, and flat-face versus sharp-corner solver divergence.
+  \item \textbf{Symmetric transfer safeguards for hybrid physics:} A controlled $2\times 2$ ablation demonstrating that classical Sys-ID fails via unidentifiable boundary drift (fixed by weak MAP priors) while residual ML fails via OOD extrapolation (fixed by multi-step loss and epistemic uncertainty gating), alongside a root-cause diagnosis of closed-loop $480\text{ Hz}$ velocity-injection instability.
+  \item \textbf{Live benchmark bug discovery and 5,400-episode PushT audit:} A code-level audit of \texttt{gym-pusht 0.1.8} exposing a silent \texttt{Body}-versus-\texttt{Shape} friction no-op bug, zero space damping, and hidden $100\text{ Hz}$ PD gains, evaluated across 3 policy families $\times$ 3 seeds $\times$ 100 paired initial states with 95\% paired bootstrap confidence intervals and SIMPLER ranking metrics.
+\end{enumerate}
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Rigid-body simulation fidelity and contact solvers.}
+Mainstream robotics simulators differ fundamentally in contact formulation: MuJoCo solves a convex compliant soft-contact optimization problem~\cite{todorov2012mujoco}, whereas Bullet/PyBullet~\cite{coumans2016pybullet} and 2D Chipmunk/\texttt{pymunk} engines rely on impulse-based linear complementarity (LCP/PGS) rigid solvers. Prior cross-engine studies have documented solver-dependent divergence in contact-rich dynamics~\cite{erez2015simulation,chung2016predictable,acosta2022validating}.
+
+\paragraph{System identification and hybrid residual physics.}
+Derivative-free system identification~\cite{chebotar2019closing,ramos2019bayessim} fits simulator parameters to observed trajectories but suffers from unidentifiability when contact modes are not excited. Hybrid residual models~\cite{ajay2018augmenting,zeng2020tossingbot} augment analytical physics with neural networks, while deep ensembles~\cite{lakshminarayanan2017simple} provide practical epistemic uncertainty estimates for OOD detection.
+
+\paragraph{Imitation learning, action chunking, and evaluation fidelity.}
+Behavioral cloning (BC) on human demonstrations suffers from mode averaging under multimodal trajectories. Receding-horizon action chunking~\cite{zhao2023act} echoes classical model predictive control (MPC), while generative policies---including Diffusion Policy~\cite{chi2023diffusion} and Conditional Flow Matching~\cite{lipman2023flow}---capture multimodal action distributions. To evaluate whether simulation rankings reflect reality, SIMPLER~\cite{li2024simpler} introduces Spearman $\rho$, Pearson $r$, and Mean Maximum Rank Violation (MMRV), which we adopt for our closed-loop PushT audit.
+
+\section{Problem formulation and evaluation methodology}
+\label{sec:method}
+
+\subsection{SE(3) trajectory discrepancy metric (Experiments 1 and 2)}
+For open-loop trajectories, we compute full-trajectory position RMSE ($\text{cm}$), geodesic quaternion orientation RMSE ($\text{deg}$), and a physically grounded combined $\mathrm{SE}(3)$ loss that weights angular error by surface corner arc displacement at radius $r = 5\text{ cm}$ ($1^\circ \approx 0.0873\text{ cm}$):
+\begin{equation}
+  \mathcal{L}_{\text{cm}} = \mathrm{RMSE}_{\text{pos}} + \left(r \cdot \frac{\pi}{180}\right)\mathrm{RMSE}_{\text{rot}}.
+\end{equation}
+All quaternions are canonicalized ($q \sim -q$ sign alignment) with explicit conversion between MuJoCo's $[w, x, y, z]$ and PyBullet's $[x, y, z, w]$ conventions.
+
+\subsection{Calibration and hybrid residual formulations (Experiment 2)}
+For classical Sys-ID, we run multi-start Powell optimization over $\theta = (\mu_{\text{eff}}, e, d_{\text{lin}}, d_{\text{ang}})$ minimizing mean trajectory loss, optionally regularized by a weak MAP L2 prior $\lambda \|\theta - \theta_{\text{prior}}\|_2^2$. For learned residuals, we compare: (i) a naive 1-step $\mathrm{SE}(3)$ \texttt{ResidualPhysicsMLP}, (ii) \texttt{GatedResMLP}, a 3-seed ensemble with zero-initialized bounded $\tanh$ outputs, multi-step cumulative-sum trajectory loss, an active near-floor motion mask $m_t$, and a pre-squash epistemic uncertainty abstention gate $\alpha_t = \exp(-(\sigma_t / \tau)^2)$, and (iii) \texttt{ResetVel}, a closed-loop velocity-residual MLP trained via teacher-forced 1-step state resets inside PyBullet.
+
+\subsection{Closed-loop sensitivity and SIMPLER ranking metrics (Experiment 3)}
+We evaluate $M = 9$ individual policies (3 architectures $\times$ 3 training seeds) across 6 physics conditions on $K = 100$ fixed initial states (\texttt{seeds 1000..1099}; $5,400$ total rollouts). To construct 95\% paired bootstrap confidence intervals without pseudoreplication, we first average across training seeds per initial state and then resample the $K = 100$ paired boards with replacement $B = 2,000$ times. To quantify cross-physics ranking fidelity between nominal scores $S$ and perturbed scores $R$, we compute Spearman $\rho$, Pearson $r$, and SIMPLER Mean Maximum Rank Violation (MMRV):
+\begin{equation}
+  \mathrm{MMRV}(S, R) = \frac{1}{M} \sum_{i=1}^{M} \max_{1 \le j \le M} |R_i - R_j| \cdot \mathbb{I}\!\left[(S_i - S_j)(R_i - R_j) < 0\right].
+\end{equation}
+
+\section{Experiment 1: open-loop rigid-body solver audit (MuJoCo vs. PyBullet)}
+\label{sec:exp1}
+
+\subsection{Experimental setup}
+We compare MuJoCo (\texttt{3.17.0}) against PyBullet (\texttt{3.2.7}) using shared geometry ($\text{half-extent} = 0.05\text{ m}$, $\text{mass} = 0.5\text{ kg}$, $g = -9.81\text{ m/s}^2$, $\mu_{\text{nom}} = 0.6$) across flat-face box sliding, smooth sphere/cylinder rolling, and spinning sharp-corner drop impacts, sweeping timestep $\Delta t$ and solver iterations. This audit immediately surfaces a critical friction-combination discrepancy: MuJoCo applies pair friction $\mu = 0.6$, whereas PyBullet multiplies body and floor friction ($0.6 \times 0.6 = 0.36$) unless floor friction is analytically normalized to $1.0$.
+
+\subsection{Key results and analysis}
+Once friction semantics are aligned (\texttt{Analytic Fix}), smooth flat-face sliding and spherical rolling agree closely and converge smoothly with smaller $\Delta t$. In contrast, sharp-corner box impacts exhibit persistent structural divergence between MuJoCo's compliant solver (\texttt{solref="0.002 1"}) and PyBullet's rigid-impulse solver, amplified by chaotic corner-tumble bifurcations (Table~\ref{tab:exp1}, Figures~\ref{fig:exp1_traj}--\ref{fig:exp1_conv}).
+
+\begin{table}[t]
+  \caption{Open-loop cross-engine discrepancy across contact topologies (MuJoCo vs. PyBullet, $\Delta t = 1/480\text{ s}$). Aligning multiplicative friction collapses smooth sliding error, whereas sharp-corner box impacts retain a persistent structural gap.}
+  \label{tab:exp1}
+  \centering
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{llcccc}
+    \toprule
+    Contact regime & Solver variant & Pos (cm) & Final (cm) & Rot (deg) & Convergence behavior \\
+    \midrule
+    Flat sliding (box)      & Naive PB ($\mu_{\text{eff}}=0.36$) & 7.46 & 8.23 & 0.81 & Multiplicative friction bug \\
+    Flat sliding (box)      & Analytic fix ($\mu_{\text{eff}}=0.60$) & 0.42 & 0.08 & 0.50 & Smooth convergence in $\Delta t$ \\
+    Smooth rolling (sphere) & Analytic fix ($\mu_{\text{eff}}=0.60$) & 0.09 & 0.07 & 1.01 & Low structural gap \\
+    Spinning impact (box)   & Analytic fix ($\mu_{\text{eff}}=0.60$) & 1.62 & 1.15 & 15.81 & Structural gap / bifurcations \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{fig1_shape_regime.png}
+  \caption{Open-loop trajectory divergence between MuJoCo and PyBullet across contact topologies. Smooth flat-face and spherical contacts align closely once multiplicative friction semantics are resolved, whereas sharp-corner impacts diverge structurally due to compliant versus rigid contact formulations.}
+  \label{fig:exp1_traj}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{fig2_impact_dt_convergence.png}
+  \caption{Timestep and solver-iteration convergence sensitivity by contact geometry. Flat sliding converges smoothly as $\Delta t$ decreases, whereas sharp-corner impacts exhibit non-monotonic sensitivity near chaotic tumble bifurcations.}
+  \label{fig:exp1_conv}
+\end{figure}
+
+\section{Experiment 2: calibration transfer vs. uncertainty-gated residual physics}
+\label{sec:exp2}
+
+\subsection{Experimental setup}
+Treating MuJoCo as ground truth across 13 rigid-body scenes ($\Delta t = 1/480\text{ s}$, $50$ iterations), we define \texttt{TRAIN\_SLIDE} (3 box slides), \texttt{TRAIN\_MIXED} (3 slides + 2 spinning box impacts), held-out \texttt{id\_sliding} (2 unseen speeds + unseen cylinder), and held-out \texttt{ood\_impact} (4 unseen spinning box drops + unseen spinning sphere). Classical Sys-ID runs Powell from 3 diverse starting points; prior-regularized calibration uses an intentionally biased friction prior $\theta_{\text{prior}} = [0.50, 0, 0, 0]$ with $\lambda = 0.05$. All neural baselines are trained across 3 random seeds ($0, 1, 2$).
+
+\begin{table}[t]
+  \caption{Multi-start system identification recovery and flat-objective unidentifiability across 3 Powell initializations. On \texttt{TRAIN\_SLIDE}, loss at $e=0.899$ vs. $e=0.000$ is identical ($0.630212\text{ cm}$, $\Delta = 0.000000\text{ cm}$).}
+  \label{tab:exp2_sysid}
+  \centering
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lcccccc}
+    \toprule
+    Calibration regime & $\mu_{\text{eff}}$ (SD) & $e$ (SD) & $d_{\text{lin}}$ (SD) & $d_{\text{ang}}$ (SD) & Loss (cm) & Evals \\
+    \midrule
+    \texttt{Calib (Slide)}       & 0.601 (0.009) & \textbf{0.899} (0.000) & 0.001 (0.042) & 0.199 (0.150) & 0.6302 & 649 \\
+    \texttt{Calib (Slide+Prior)} & 0.590 (0.006) & \textbf{0.001} (0.000) & 0.051 (0.031) & 0.001 (0.006) & 0.6305$^*$ & 413 \\
+    \texttt{Calib (Mixed)}       & 0.579 (0.011) & 0.104 (0.059)          & 0.118 (0.154) & 0.040 (0.009) & 2.6373 & 547 \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{2pt}
+  \par\raggedright\footnotesize{$^*$Includes the weak L2 MAP prior objective term ($\lambda = 0.05$).}
+\end{table}
+
+\begin{table}[t]
+  \caption{Held-out in-distribution (sliding) vs. OOD (spinning impact) transfer error. Weak MAP priors and epistemic uncertainty gating symmetrically prevent OOD collapse across classical and neural paradigms.}
+  \label{tab:exp2_transfer}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{llccccccc}
+    \toprule
+    & & \multicolumn{3}{c}{In-Distribution (Sliding)} & \multicolumn{3}{c}{OOD (Spinning Impact)} & \\
+    \cmidrule(lr){3-5} \cmidrule(lr){6-8}
+    Group & Method & Pos (cm) & Rot ($^\circ$) & Loss (cm) & Pos (cm) & Rot ($^\circ$) & Loss (cm) & $\alpha$ (ID$\to$OOD) \\
+    \midrule
+    Base   & \texttt{Naive PB}         & 10.43 & 1.65 & 10.57 & 3.38 & 68.99 & 9.40 & --- \\
+    Base   & \texttt{Analytic Fix}     & 0.75  & 1.58 & 0.88  & 4.81 & 31.14 & \textbf{7.52} & --- \\
+    Sys-ID & \texttt{Calib (Slide)}    & 0.75  & 1.57 & 0.88  & 46.46 & 95.23 & 54.77 & --- \\
+    Sys-ID & \texttt{Calib (Slide+Prior)} & 0.74 & 1.57 & \textbf{0.87} & \textbf{4.86} & 45.85 & 8.86 & --- \\
+    Sys-ID & \texttt{Calib (Mixed)}    & 0.79  & 1.55 & 0.93  & 8.02 & 75.19 & 14.58 & --- \\
+    ResMLP & \texttt{Analytic+ResMLP}  & $2.85 \pm 0.30$ & $3.44 \pm 0.54$ & $3.15 \pm 0.31$ & $76.23 \pm 17.23$ & $73.42 \pm 23.89$ & $82.63 \pm 19.28$ & --- \\
+    ResMLP & \texttt{Slide+ResMLP}     & $1.99 \pm 0.23$ & $5.57 \pm 0.60$ & $2.48 \pm 0.18$ & $73.52 \pm 5.72$  & $105.44 \pm 6.78$ & $82.72 \pm 6.16$  & --- \\
+    ResMLP & \texttt{Mixed+ResMLP}     & $3.15 \pm 0.14$ & $2.85 \pm 0.14$ & $3.40 \pm 0.15$ & $15.44 \pm 2.77$  & $86.40 \pm 12.46$ & $22.98 \pm 1.86$  & --- \\
+    Gated  & \texttt{Slide+GatedRes}   & 1.47  & 1.76 & 1.63  & 5.58 & \textbf{28.40} & 8.06  & $0.92 \to 0.18$ \\
+    Gated  & \texttt{Mixed+GatedRes}   & \textbf{0.68} & 2.18 & \textbf{0.87} & 6.76 & 39.67 & 10.23 & $0.99 \to 0.65$ \\
+    CL-ML  & \texttt{Mixed+ResetVel}   & $276.4 \pm 302.1$ & $110.2 \pm 7.0$ & $286.0 \pm 302.3$ & $584.5 \pm 894.3$ & $98.7 \pm 5.8$ & $593.2 \pm 894.8$ & --- \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\subsection{Core findings}
+\paragraph{Flat-objective unidentifiability and MAP prior rescue.}
+Unregularized sliding calibration drifts to the upper bound $e = 0.899$ with zero training signal ($\Delta = 0.000000\text{ cm}$), triggering a $7.3\times$ OOD combined-loss explosion ($54.77\text{ cm}$; Table~\ref{tab:exp2_sysid}--\ref{tab:exp2_transfer}, Figure~\ref{fig:exp2_ident}). Adding a weak MAP prior ($\lambda = 0.05$) recovers $\mu \approx 0.59$--$0.60$ from an intentionally biased prior ($0.50$) while pinning $e \approx 0.001$, slashing OOD error by $6.2\times$ ($8.86\text{ cm}$).
+
+\paragraph{Structural negative interference in \texttt{Calib (Mixed)}.}
+Pooling sliding and impact data into four global constants degrades both sliding ($0.75 \to 0.79\text{ cm}$) and unseen sphere impacts ($0.35 \to 8.96\text{ cm}$), evidencing structural misspecification across contact topologies.
+
+\paragraph{Uncertainty-gated residual ML and the partial-coverage trade-off.}
+Multi-step cumulative-sum loss, zero-initialized bounded outputs, and epistemic ensemble gating cut OOD position blowup by $>13\times$ ($76.23 \to 5.58\text{ cm}$) on \texttt{Slide+GatedRes} ($\alpha: 0.92 \to 0.18$, dropping to $\alpha = 0.027$ on the unseen sphere; Figure~\ref{fig:exp2_transfer}). Completing the $2\times 2$ grid shows \texttt{Mixed+GatedRes} beats \texttt{Analytic Fix} on all unseen slides ($0.68\text{ cm}$) and interpolated box impacts (\texttt{v1.2\_w6}: $2.97 \to 1.55\text{ cm}$), but raises ensemble confidence on the unseen shape-blind sphere ($\alpha = 0.53$, rotation $1.26^\circ \to 32.49^\circ$).
+
+\paragraph{Closed-loop energy injection (\texttt{Mixed+ResetVel}).}
+Teleporting PyBullet's rigid solver to MuJoCo's compliant soft-contact poses triggers artificial floor depenetration impulses during teacher forcing (stalling normalized train MSE at $0.68$--$0.69$), which at $480\text{ Hz}$ closed-loop creates runaway positive-feedback covariate shift ($584.54\text{ cm}$ OOD).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.98\linewidth]{fig3_calibration_transfer.png}
+  \caption{In-distribution sliding vs. OOD impact transfer across classical calibration and residual ML methods. Left: mean trajectory position RMSE (symlog scale). Right: orientation RMSE. Error bars show $\pm 1$ SD across 3 seeds (clamped at 0); inline annotations report mean epistemic gate openness $\alpha$ for \texttt{GatedResMLP} ensembles. Unstable \texttt{Mixed+ResetVel} ($276 / 585\text{ cm}$) is omitted from axes and reported in Table~\ref{tab:exp2_transfer}.}
+  \label{fig:exp2_transfer}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.88\linewidth]{fig4_param_identifiability.png}
+  \caption{Parameter identifiability across multi-start Powell initializations on slide-only (left) vs. mixed (right) training sets. Without vertical excitation, \texttt{restitution} drifts uniformly to its $0.90$ upper bound and \texttt{ang\_damp} scatters widely ($\text{SD} = 0.150$), whereas \texttt{mu\_eff} converges tightly near the true $0.60$ dashed reference.}
+  \label{fig:exp2_ident}
+\end{figure}
+
+\section{Experiment 3: closed-loop PushT policy sensitivity and ranking fidelity}
+\label{sec:exp3}
+
+\subsection{Simulator code audit and perturbation design}
+Inspecting \texttt{gym-pusht 0.1.8} (\texttt{pymunk 6.11.1}) at runtime reveals three undocumented physics mechanisms: (1) a live \textbf{silent \texttt{Body}-vs-\texttt{Shape} friction bug}, where \texttt{agent.friction = 1} and \texttt{block.friction = 1} create unused Python attributes on \texttt{pymunk.Body} while leaving actual collision \texttt{Shape} friction at $[0.0]$ and $[0.0, 0.0]$; (2) \textbf{quasi-static zero damping} (\texttt{space.damping = 0.0}), which zeros all momentum every $10\text{ ms}$ substep (whereas even $d = 0.001$ restores $50.1\%$ velocity retention over one $0.1\text{ s}$ action step via $d^{0.1}$); and (3) a \textbf{hidden $100\text{ Hz}$ PD loop} running 10 substeps of $a = K_p(x_{\text{target}} - x) - K_v \dot{x}$ per $10\text{ Hz}$ action with critically damped default gains $(100, 20)$.
+
+We train three policy architectures across 3 seeds each on the 206 human demonstrations from \texttt{lerobot/pusht\_keypoints} ($25,650$ frames; verified $0.0\text{ px}$ max pairwise keypoint discrepancy against \texttt{gym-pusht}): \texttt{BC-MLP} (1-step reactive), \texttt{Chunk-MLP} (2-frame history $\to$ 8-step MSE chunk, execute 4), and \texttt{Flow-Chunk} ($x_1$-prediction Conditional Flow Matching ResMLP, 15 Euler steps $\to$ 8-step chunk, execute 4). All 9 policies are evaluated across 6 physics conditions on 100 paired initial states ($5,400$ episodes; Tables~\ref{tab:exp3_perf}--\ref{tab:exp3_simpler}).
+
+\begin{table}[t]
+  \caption{Closed-loop PushT performance across \texttt{pymunk} physics perturbations (100 paired episodes $\times$ 3 seeds, 95\% paired bootstrap CIs). Halving PD bandwidth (\texttt{soft\_pd}) dominates contact-physics perturbations.}
+  \label{tab:exp3_perf}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lcccccc}
+    \toprule
+    & \multicolumn{2}{c}{\texttt{BC-MLP}} & \multicolumn{2}{c}{\texttt{Chunk-MLP}} & \multicolumn{2}{c}{\texttt{Flow-Chunk}} \\
+    \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+    Physics condition & Rew [95\% CI] & Succ [95\% CI] & Rew [95\% CI] & Succ [95\% CI] & Rew [95\% CI] & Succ [95\% CI] \\
+    \midrule
+    \texttt{nominal}          & 0.460 [0.405, 0.516] & 7.7\% [4.7, 11.0] & 0.680 [0.625, 0.734] & 19.7\% [14.7, 24.7] & \textbf{0.885} [0.843, 0.923] & \textbf{52.7\%} [46.7, 58.7] \\
+    \texttt{friction\_patched} & 0.378 [0.330, 0.426] & 6.7\% [3.7, 10.0] & 0.646 [0.592, 0.702] & 16.0\% [12.0, 20.3] & 0.881 [0.843, 0.916] & 47.3\% [42.0, 52.7] \\
+    \texttt{mild\_inertia}    & 0.463 [0.407, 0.519] & 6.3\% [4.0, 9.0]  & 0.675 [0.619, 0.726] & 17.0\% [13.0, 21.3] & 0.869 [0.827, 0.909] & 46.0\% [39.7, 52.3] \\
+    \texttt{slick\_inertia}   & 0.494 [0.436, 0.550] & 7.3\% [4.7, 10.3] & 0.694 [0.641, 0.745] & 16.7\% [12.3, 21.3] & 0.854 [0.814, 0.891] & \textbf{35.0\%} [30.0, 40.0] \\
+    \texttt{soft\_pd} (25/10) & 0.389 [0.339, 0.437] & 2.0\% [0.7, 3.7]  & \textbf{0.412} [0.362, 0.458] & \textbf{4.0\%} [2.0, 6.3] & \textbf{0.586} [0.527, 0.641] & \textbf{12.3\%} [9.0, 16.0] \\
+    \texttt{realistic\_combo} & 0.399 [0.346, 0.449] & 9.3\% [5.7, 13.0] & 0.659 [0.596, 0.717] & 16.3\% [12.3, 20.7] & 0.848 [0.804, 0.887] & \textbf{39.7\%} [33.7, 45.7] \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{table}[t]
+  \caption{SIMPLER policy-ranking fidelity vs. nominal PushT across all $M = 9$ trained policies.}
+  \label{tab:exp3_simpler}
+  \centering
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lcccccc}
+    \toprule
+    & \multicolumn{3}{c}{Max-Reward} & \multicolumn{3}{c}{Binary Success} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-7}
+    Perturbed condition & $\rho$ ($p$) & $r$ & MMRV ($\downarrow$) & $\rho$ ($p$) & $r$ & MMRV ($\downarrow$) \\
+    \midrule
+    \texttt{friction\_patched} & 0.933 ($2.4\times 10^{-4}$) & 0.992 & 0.0142 & 0.874 ($2.1\times 10^{-3}$) & 0.980 & 0.0489 \\
+    \texttt{mild\_inertia}     & 0.917 ($5.1\times 10^{-4}$) & 0.995 & 0.0092 & 0.983 ($1.9\times 10^{-6}$) & 0.989 & 0.0022 \\
+    \texttt{slick\_inertia}    & 0.950 ($8.8\times 10^{-5}$) & 0.989 & 0.0077 & 0.917 ($5.1\times 10^{-4}$) & 0.965 & 0.0278 \\
+    \texttt{soft\_pd}          & \textbf{0.867} ($2.5\times 10^{-3}$) & \textbf{0.893} & 0.0249 & 0.812 ($7.9\times 10^{-3}$) & \textbf{0.900} & 0.0211 \\
+    \texttt{realistic\_combo}  & 0.900 ($9.4\times 10^{-4}$) & 0.985 & \textbf{0.0289} & \textbf{0.733} ($2.5\times 10^{-2}$) & 0.938 & \textbf{0.0733} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\subsection{Core findings}
+\paragraph{Classical PD bandwidth dominates contact physics.}
+Halving the hidden $100\text{ Hz}$ PD bandwidth (\texttt{soft\_pd}) crashes \texttt{Flow-Chunk} binary success by $4.3\times$ ($52.7\% \to 12.3\%$, $-40.3\text{ pp}$) and inflicts $4\times$ larger coverage losses on open-loop chunked policies ($-0.27$ to $-0.30$) than on 1-step reactive \texttt{BC-MLP} ($-0.07$; Figure~\ref{fig:exp3_sens}--\ref{fig:exp3_rank}), proving chunked policies implicitly overfit to hidden low-level actuator dynamics.
+
+\paragraph{The continuous metric illusion.}
+Under \texttt{slick\_inertia} and \texttt{realistic\_combo}, continuous coverage on \texttt{Flow-Chunk} shifts by only $-0.03$ to $-0.04$, yet strict binary success ($\ge 95\%$ overlap) drops by $17.7\text{ pp}$ and $13.0\text{ pp}$ with non-overlapping 95\% paired bootstrap CIs. Closed-loop replanning absorbs gross transport error but breaks under millimeter-level contact alignment.
+
+\paragraph{Architecture-specific physics interactions.}
+Patching friction hurts mode-averaging \texttt{BC-MLP} most ($-0.08$ coverage) as surface stick amplifies stalls, whereas \texttt{slick\_inertia} slightly aids stalled \texttt{BC-MLP} ($+0.03$) while hurting precision \texttt{Flow-Chunk} ($-17.7\text{ pp}$ success) via post-push overshoot.
+
+\paragraph{Macro preservation vs. micro inversion.}
+Coarse architectural ordering (\texttt{Flow-Chunk} $>$ \texttt{Chunk-MLP} $>$ \texttt{BC-MLP}) holds across all regimes, but individual checkpoint rankings invert under \texttt{realistic\_combo} binary success ($\rho = 0.733$, $\text{MMRV} = 0.073$; e.g., \texttt{Chunk-MLP} seed 1 drops from $21\%$ to $11\%$, below \texttt{BC-MLP} seed 2's $13\%$) and \texttt{soft\_pd} coverage (\texttt{BC-MLP} seed 1 outscores two \texttt{Chunk-MLP} seeds).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.98\linewidth]{fig5_pusht_physics_sensitivity.png}
+  \caption{Closed-loop PushT coverage score (left) and strict binary success rate ($\ge 95\%$ overlap, right) across \texttt{pymunk} physics perturbations, averaged over 3 seeds and 100 paired initial states with 95\% paired bootstrap CIs. Binary success exposes steep drops under \texttt{slick\_inertia} ($-18\text{ pp}$), \texttt{realistic\_combo} ($-13\text{ pp}$), and \texttt{soft\_pd} ($-40\text{ pp}$).}
+  \label{fig:exp3_sens}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.98\linewidth]{fig6_pusht_ranking_fidelity.png}
+  \caption{Left: $\Delta$ mean max-reward heatmap (annotated with $\Delta$ binary success \%) relative to nominal \texttt{gym-pusht}, highlighting $4\times$ stronger actuator-bandwidth vulnerability in chunked policies. Right: individual trajectories for all 9 trained policies (thin lines) and architecture means (bold lines) across physics conditions, annotated with 9-policy Spearman $\rho$ and SIMPLER MMRV ($V$).}
+  \label{fig:exp3_rank}
+\end{figure}
+
+\section{Discussion, auditing guidelines, and limitations}
+\label{sec:discussion}
+
+\paragraph{Synthesis across all three levels.}
+Open-loop solver audits (Experiment 1) expose structural contact divergence; hybrid calibration (Experiment 2) shows that pooling diverse contact regimes without geometry conditioning or physical priors causes negative interference and OOD collapse; and closed-loop PushT (Experiment 3) proves that while feedback stabilizes coarse transport, neural policies remain tightly coupled to hidden classical PD loops and precision contact physics.
+
+\paragraph{Practical auditing checklist for Physical AI benchmarks.}
+(1) Audit live simulator attributes at runtime to catch silent no-ops (\texttt{Body}-vs-\texttt{Shape} friction) and multiplicative conventions. (2) Never calibrate unexcited parameters without physical MAP priors, and never deploy residual dynamics without OOD uncertainty abstention. (3) Report low-level controller gains ($K_p, K_v$, sub-stepping rate) alongside neural architectures and test actuator-bandwidth shifts. (4) Report strict precision thresholds alongside continuous rewards using paired initial states, paired bootstrap CIs, and SIMPLER MMRV.
+
+\paragraph{Limitations.}
+Experiments 1 and 2 use sim-to-sim evaluation (MuJoCo as surrogate ground truth for PyBullet) rather than physical motion-capture hardware, and \texttt{GatedResMLP} is shape-blind and open-loop post-step. Experiment 3 evaluates state/keypoint policies on planar 2D pushing (\texttt{gym-pusht}) with $M=9$ policies rather than 3D visuomotor policies on real hardware.
+
+\section{Conclusion}
+\label{sec:conclusion}
+Across open-loop contact simulation, hybrid system identification, and 5,400 closed-loop manipulation rollouts, our audit demonstrates that neural policies do not render classical physics and control obsolete. Open-loop engines structurally diverge on sharp contacts, weak MAP priors and epistemic uncertainty gates symmetrically stabilize hybrid transfer, and closed-loop imitation policies remain acutely vulnerable to undocumented low-level PD gains and precision contact shifts beneath them.
+
+\begin{ack}
+This work was inspired by the curriculum and readings of the Georgia Tech MSCS Physical AI seminar; The author thanks the course staff for curating the foundational materials that motivated this empirical audit. The author also acknowledges the use of Google's Gemini 4 Neon as a research and writing assistant for experimental design discussion, Python and LaTeX code drafting, and manuscript editing; the author executed all experiments on local CPU and takes full responsibility for the verified data, analysis, and claims. This research did not receive external funding and the author declares that it has no competing interests. 
+\end{ack}
+
+\section*{References}
+\medskip
+{
+\small
+[1] Todorov, E., Erez, T., \& Tassa, Y.\ (2012) MuJoCo: A physics engine for model-based control. In {\it IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, pp.\ 5026--5033.
+
+[2] Coumans, E., \& Bai, Y.\ (2016--2021) PyBullet, a Python module for physics simulation for games, robotics and machine learning. \url{http://pybullet.org}.
+
+[3] Erez, T., Tassa, Y., \& Todorov, E.\ (2015) Simulation tools for model-based robotics: Comparison of Bullet, Havok, MuJoCo, ODE and PhysX. In {\it IEEE International Conference on Robotics and Automation (ICRA)}, pp.\ 4397--4404.
+
+[4] Chung, S.-J., \& Pollard, N.\ (2016) Predictable behavior during contact simulation: A comparison of selected physics engines. {\it Computer Animation and Virtual Worlds} {\bf 27}(3--4):262--270.
+
+[5] Acosta, B., Yang, W., \& Posa, M.\ (2022) Validating robotics simulators on real-world impacts. {\it IEEE Robotics and Automation Letters} {\bf 7}(3):6471--6478.
+
+[6] Chebotar, Y., Handa, A., Makoviychuk, V., Macklin, M., Issac, J., Ratliff, N., \& Fox, D.\ (2019) Closing the sim-to-real loop: Adapting simulation randomization with real world experience. In {\it ICRA}, pp.\ 8973--8979.
+
+[7] Ramos, F., Possas, R.C., \& Fox, D.\ (2019) BayesSim: Adaptive domain randomization via probabilistic inference for robotics simulators. In {\it Robotics: Science and Systems (RSS)}.
+
+[8] Ajay, A., Wu, J., Fazeli, N., Bauza, M., Kaelbling, L.P., Tenenbaum, J.B., \& Rodriguez, A.\ (2018) Augmenting physical simulators with stochastic neural networks: Case study of planar pushing and bouncing. In {\it IROS}, pp.\ 3066--3073.
+
+[9] Zeng, A., Song, S., Lee, J., Rodriguez, A., \& Funkhouser, T.\ (2020) TossingBot: Learning to throw arbitrary objects with residual physics. {\it IEEE Transactions on Robotics} {\bf 36}(4):1307--1319.
+
+[10] Lakshminarayanan, B., Pritzel, A., \& Blundell, C.\ (2017) Simple and scalable predictive uncertainty estimation using deep ensembles. In {\it Advances in Neural Information Processing Systems (NeurIPS)}.
+
+[11] Chi, C., Feng, S., Du, Y., Xu, Z., Cousineau, E., Burchfiel, B., \& Song, S.\ (2023) Diffusion Policy: Visuomotor policy learning via action diffusion. In {\it RSS}.
+
+[12] Lipman, Y., Chen, R.T.Q., Ben-Hamu, H., Nickel, M., \& Le, M.\ (2023) Flow matching for generative modeling. In {\it International Conference on Learning Representations (ICLR)}.
+
+[13] Zhao, T.Z., Kumar, V., Levine, S., \& Finn, C.\ (2023) Learning fine-grained bimanual manipulation with low-cost hardware. In {\it RSS}.
+
+[14] Li, X., Hsu, K., Gu, J., Pertsch, K., Mees, O., Walke, H.R., Fu, C., Lunawat, I., Sieh, I., Kirmani, S., Levine, S., Wu, J., Finn, C., Su, H., Vuong, Q., \& Xiao, T.\ (2024) Evaluating real-world robot manipulation policies in simulation. In {\it Conference on Robot Learning (CoRL)}.
+
+[15] Cadene, R., Alibert, S., Soare, A., Gallouedec, Q., Zouitine, A., \& Wolf, T.\ (2024) LeRobot: State-of-the-art machine learning for real-world robotics in PyTorch. \url{https://github.com/huggingface/lerobot}.
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\appendix
+
+\section{Compute and software reproducibility manifest}
+\label{app:repro}
+All experiments ran on CPU-only WSL2 Linux (\texttt{6.18.58.1-microsoft-standard-WSL2-x86\_64}) with Python \texttt{3.10.12}. Package versions: \texttt{mujoco 3.17.0}, \texttt{pybullet 3.2.7}, \texttt{gymnasium 1.4.0}, \texttt{gym-pusht 0.1.8}, \texttt{pymunk 6.11.1}, \texttt{torch 2.14.1+cpu}, \texttt{numpy 2.2.6}, \texttt{scipy 1.15.3}, \texttt{pyarrow 25.0.1}, and \texttt{matplotlib 3.10.9}. Wall-clock runtimes: $84.0\text{ s}$ for Experiment 2; $912.5\text{ s}$ training + $664.4\text{ s}$ parallel evaluation ($5,400$ episodes across 6 CPU workers) for Experiment 3. Full per-seed and per-scene logs are archived in \texttt{results/exp2\_calibration.json} and \texttt{results/exp3\_pusht\_sensitivity.json}.
+
+\section{Architectures, hyperparameters, and loss functions}
+\label{app:arch}
+\paragraph{Experiment 2.}
+\texttt{ResidualPhysicsMLP} and \texttt{GatedResidualMLP} use 2 hidden layers of width 64 with $\tanh$ activations mapping 11D translation-invariant state features $(z, v_{\text{lin}}, q_{\text{canon}}, \omega)$ to 6D $\mathrm{SE}(3)$ step residuals. \texttt{GatedResidualMLP} zero-initializes its output layer, bounds outputs by $2\times$ max training step magnitude via $\tanh$, trains for 350 epochs ($\text{lr}=3\times 10^{-3}$, AdamW, weight decay $10^{-4}$), and calibrates $\tau$ at $2\times$ the 95th percentile of active-contact training ensemble spread ($\tau = 0.0958$ slide-only; $\tau = 0.0489$ mixed).
+
+\paragraph{Experiment 3.}
+\texttt{BC-MLP} and \texttt{Chunk-MLP} use 3-layer \texttt{Linear+LayerNorm+SiLU} MLPs of width 256 trained with MSE for 150 epochs ($\text{batch size}=256$, $\text{lr}=10^{-3}$, AdamW, cosine schedule, gradient clip $1.0$). \texttt{Flow-Chunk} uses a 3-block Residual MLP (width 256) with 16D sinusoidal Fourier time embeddings ($f \in [1, 10]$), trained for 150 epochs ($\text{lr}=1.5\times 10^{-3}$) with $x_1$-prediction flow matching loss and sampled via 15 Euler steps.
+
+\section{Granular per-scene and per-seed breakdowns}
+\label{app:granular}
+In Experiment 2, \texttt{Mixed+GatedRes} reduces error on interpolated box impact \texttt{test\_imp\_box\_v1.2\_w6} from $2.97\text{ cm}$ (\texttt{Analytic Fix}) to $1.55\text{ cm}$ ($\alpha = 0.85$), while on unseen rolling sphere \texttt{test\_imp\_sph\_v1.2\_w6}, \texttt{Slide+GatedRes} abstains cleanly ($\alpha = 0.027$, $1.26^\circ$ rot RMSE) whereas \texttt{Mixed+GatedRes} remains overconfident ($\alpha = 0.525$, $32.49^\circ$ rot RMSE). In Experiment 3, under \texttt{realistic\_combo} binary success, \texttt{Chunk-MLP} seed 1 drops from $21.0\%$ to $11.0\%$ while \texttt{BC-MLP} seed 2 rises from $4.0\%$ to $13.0\%$, driving 9-policy Spearman $\rho$ down to $0.733$ ($\text{MMRV} = 0.073$).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+% Uncomment below if including the NeurIPS checklist file:
+% \newpage
+% \input{checklist.tex}
+
+\end{document}
